@@ -1,5 +1,6 @@
-"""CNE6 Leverage 二级因子的公开资料等权复现。"""
+"""使用PIT年报事件的CNE6 Leverage等权复现。"""
 
+import numpy as np
 import pandas as pd
 
 from factor_base import FactorBase
@@ -8,19 +9,17 @@ from factors.barra.BarraCNE6Descriptors import (
     calculate_dtoa,
     calculate_mlev,
     combine_descriptors_equal_weight,
-    latest_annual_value,
 )
 
 
-class BarraLeverage(FactorBase):
-    """MLEV、BLEV 和 DTOA 标准化后等权合成。"""
+class BarraLeveragePIT(FactorBase):
+    """同一年报构造MLEV、BLEV、DTOA，保留原截面标准化与合成。"""
 
     def __init__(self):
         super().__init__(
             window="7Y",
-            data_fields=[
-                "total_mv",
-                "report_end_date",
+            data_fields=["total_mv"],
+            financial_report_fields=[
                 "total_hldr_eqy_exc_min_int_mrq",
                 "oth_eqt_tools_p_shr_mrq",
                 "total_liab_mrq",
@@ -35,25 +34,29 @@ class BarraLeverage(FactorBase):
         symbols: list[str],
         market_data: dict[str, pd.DataFrame],
         history_start: str,
+        financial_report_data: pd.DataFrame,
     ) -> pd.Series:
-        report_end_dates = market_data["report_end_date"].loc[
-            history_start:trade_date
-        ].reindex(columns=symbols)
-
-        def annual(field: str, fill_value=None) -> pd.Series:
-            values = market_data[field].loc[
-                history_start:trade_date
-            ].reindex(columns=symbols)
-            if fill_value is not None:
-                values = values.fillna(fill_value)
-            return latest_annual_value(values, report_end_dates)
-
-        preferred_equity = annual("oth_eqt_tools_p_shr_mrq", fill_value=0)
-        total_liabilities = annual("total_liab_mrq")
-        current_liabilities = annual("total_cur_liab_mrq")
-        total_assets = annual("total_assets_mrq")
+        """取所有来源中最新可见年报；缺失字段不回退其他年度。"""
+        result = pd.Series(np.nan, index=symbols, dtype=float)
+        if financial_report_data.empty:
+            return result
+        annual = financial_report_data.reset_index()
+        annual = annual[annual["report_end_date"].str.endswith("1231")]
+        if annual.empty:
+            return result
+        latest = (
+            annual.sort_values("report_end_date")
+            .groupby("ts_code", sort=False).tail(1)
+            .set_index("ts_code").reindex(symbols)
+        )
+        latest["oth_eqt_tools_p_shr_mrq"] = latest["oth_eqt_tools_p_shr_mrq"].fillna(0)
+        latest = latest.replace([np.inf, -np.inf], np.nan)
+        preferred_equity = latest["oth_eqt_tools_p_shr_mrq"]
+        total_liabilities = latest["total_liab_mrq"]
+        current_liabilities = latest["total_cur_liab_mrq"]
+        total_assets = latest["total_assets_mrq"]
         book_common_equity = (
-            annual("total_hldr_eqy_exc_min_int_mrq") - preferred_equity
+            latest["total_hldr_eqy_exc_min_int_mrq"] - preferred_equity
         )
         long_term_debt = total_liabilities - current_liabilities
 

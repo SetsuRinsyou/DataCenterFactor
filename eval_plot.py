@@ -281,7 +281,7 @@ def plot_group_report(report: dict, output_path: str | Path) -> Path:
     figure = Figure(figsize=(17, 11))
     FigureCanvasAgg(figure)
     grid = figure.add_gridspec(3, 3, top=0.83, bottom=0.09, hspace=0.45, wspace=0.35)
-    figure.suptitle(report["title"] + " | Close Group Backtest", fontsize=12)
+    figure.suptitle(report["title"] + " | Open Group Backtest", fontsize=12)
     plot_report_cards(figure, report["group_cards"])
     groups = report["groups"]
     cumulative = groups.subtract(1)

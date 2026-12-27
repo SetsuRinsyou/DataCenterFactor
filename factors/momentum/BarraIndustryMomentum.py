@@ -10,7 +10,7 @@ from factors.barra.BarraCNE6Descriptors import (
 
 
 class BarraIndustryMomentum(FactorBase):
-    """以申万一级行业计算 INDMOM。"""
+    """以申万一级行业代理 GICS 子行业计算 INDMOM。"""
 
     def __init__(self):
         super().__init__(

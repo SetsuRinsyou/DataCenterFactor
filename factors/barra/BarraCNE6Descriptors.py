@@ -51,10 +51,18 @@ def _weighted_regression(
     window: int,
     half_life: float,
     min_observations: int,
+    aggregate_days: int = 1,
 ) -> tuple[pd.Series, pd.Series, pd.Series]:
-    stocks = stock_returns.tail(window).apply(pd.to_numeric, errors="coerce")
+    stocks = stock_returns.apply(pd.to_numeric, errors="coerce")
+    benchmark = pd.to_numeric(benchmark_returns.reindex(stocks.index), errors="coerce")
+    if aggregate_days > 1:
+        stocks = np.expm1(np.log1p(stocks).rolling(aggregate_days).sum())
+        benchmark = np.expm1(
+            np.log1p(benchmark).rolling(aggregate_days).sum()
+        )
+    stocks = stocks.tail(window)
     benchmark = pd.to_numeric(
-        benchmark_returns.reindex(stocks.index), errors="coerce"
+        benchmark.reindex(stocks.index), errors="coerce"
     )
     weights = _exponential_weights(len(stocks), half_life)
     alpha = {}
@@ -349,9 +357,9 @@ def calculate_hbeta(
     stock_returns: pd.DataFrame,
     benchmark_returns: pd.Series,
 ) -> pd.Series:
-    """252 日、半衰期 63 日加权回归的市场 Beta。"""
+    """504 日、半衰期 252 日、4 日收益汇集的市场 Beta。"""
     return _weighted_regression(
-        stock_returns, benchmark_returns, 252, 63, 126
+        stock_returns, benchmark_returns, 504, 252, 252, aggregate_days=4
     )[1]
 
 
@@ -361,7 +369,7 @@ def calculate_hsigma(
 ) -> pd.Series:
     """HBETA 同一回归的残差波动率。"""
     return _weighted_regression(
-        stock_returns, benchmark_returns, 252, 63, 126
+        stock_returns, benchmark_returns, 504, 252, 252, aggregate_days=4
     )[2]
 
 
@@ -432,23 +440,52 @@ def calculate_stoa(turnover: pd.DataFrame) -> pd.Series:
 
 
 def calculate_atvr(turnover: pd.DataFrame) -> pd.Series:
-    """过去 252 日、半衰期 63 日的换手率加权和。"""
-    return _weighted_sum(turnover, 252, 63, 126)
+    """过去 252 日、半衰期 63 日的年化换手率。"""
+    return 252 * _weighted_sum(turnover, 252, 63, 126)
 
 
 # Momentum
 
 
 def calculate_strev(stock_returns: pd.DataFrame) -> pd.Series:
-    """过去 21 日、半衰期 5 日的对数收益率加权和。"""
+    """63 日、半衰期 10 日、滞后 1 日并平滑 3 日的反转收益。"""
     log_returns = np.log1p(stock_returns.apply(pd.to_numeric, errors="coerce"))
-    return _weighted_sum(log_returns, 21, 5, 21)
+    values = [
+        _weighted_sum(log_returns.iloc[:-lag], 63, 10, 63)
+        for lag in range(1, 4)
+    ]
+    smoothed = pd.DataFrame(values)
+    return -smoothed.mean(axis=0).where(smoothed.notna().all(axis=0))
 
 
-def calculate_season(lagged_month_returns: pd.DataFrame) -> pd.Series:
-    """过去五年同一季节月份的已实现次月收益率均值。"""
-    values = lagged_month_returns.tail(5).apply(pd.to_numeric, errors="coerce")
-    return values.mean(axis=0).where(values.notna().sum(axis=0) == 5)
+def calculate_season(stock_close: pd.DataFrame, trade_date: str) -> pd.Series:
+    """过去五年相同日历日之后一个月的日收益均值/标准差。"""
+    close = stock_close.apply(pd.to_numeric, errors="coerce")
+    dates = pd.to_datetime(close.index.astype(str), format="%Y%m%d")
+    signal_day = pd.Timestamp(trade_date)
+    windows = []
+    for year in range(1, 6):
+        start = signal_day - pd.DateOffset(years=year)
+        end = start + pd.DateOffset(months=1)
+        windows.append(close.loc[(dates >= start) & (dates <= end)])
+    result = {}
+    for symbol in close.columns:
+        samples = []
+        complete = True
+        for window in windows:
+            prices = window[symbol].dropna()
+            if len(prices) < 2:
+                complete = False
+                break
+            samples.extend(
+                prices.pct_change(fill_method=None).iloc[1:].tolist()
+            )
+        result[symbol] = (
+            np.mean(samples) / np.std(samples, ddof=1)
+            if complete and len(samples) >= 2 and np.std(samples, ddof=1) > 0
+            else np.nan
+        )
+    return pd.Series(result, dtype=float)
 
 
 def calculate_indmom(
@@ -465,7 +502,7 @@ def calculate_indmom(
     lagged_values = []
     for lag in range(3, 6):
         end = len(log_returns) - lag
-        strength = _weighted_sum(log_returns.iloc[:end], 126, 21, 63)
+        strength = _weighted_sum(log_returns.iloc[:end], 126, 20, 63)
         exposure_date = log_returns.index[end - 1]
         daily_industry = industry.reindex(
             index=[exposure_date], columns=returns.columns
@@ -489,14 +526,15 @@ def calculate_indmom(
         weight_sum = frame["weight"].groupby(
             frame["industry"]
         ).transform("sum")
-        weighted_strength = (
+        weighted_sum = (
             frame["strength"] * frame["weight"]
-        ).groupby(frame["industry"]).transform("sum") / weight_sum
-        own_contribution = (
-            frame["strength"] * frame["weight"] / weight_sum
-        )
+        ).groupby(frame["industry"]).transform("sum")
+        peer_weight = weight_sum - frame["weight"]
         lagged_values.append(
-            (weighted_strength - own_contribution).reindex(returns.columns)
+            (
+                (weighted_sum - frame["strength"] * frame["weight"])
+                / peer_weight.where(peer_weight > 0)
+            ).reindex(returns.columns)
         )
     return pd.DataFrame(lagged_values).mean(axis=0)
 
@@ -518,10 +556,18 @@ def calculate_halpha(
     stock_returns: pd.DataFrame,
     benchmark_returns: pd.Series,
 ) -> pd.Series:
-    """HBETA 同一回归的截距项。"""
-    return _weighted_regression(
-        stock_returns, benchmark_returns, 252, 63, 126
-    )[0]
+    """HBETA 截距按 504 日/252 日回归，滞后 11 日并平滑 11 日。"""
+    if len(stock_returns) < 528:
+        return pd.Series(np.nan, index=stock_returns.columns, dtype=float)
+    values = []
+    for lag in range(11, 22):
+        values.append(
+            _weighted_regression(
+                stock_returns.iloc[:-lag], benchmark_returns.iloc[:-lag],
+                504, 252, 252, aggregate_days=4,
+            )[0]
+        )
+    return pd.DataFrame(values).mean(axis=0)
 
 
 # Quality
@@ -765,19 +811,19 @@ def calculate_rr(
 
 
 def calculate_etopf_c(
-    quarterly_forecast_ep_changes: pd.DataFrame,
+    monthly_forecast_ep_changes: pd.DataFrame,
     weights: Sequence[float],
 ) -> pd.Series:
-    """最近四个季度分析师预测 EP 比相对变化的加权均值。"""
-    return _weighted_changes(quarterly_forecast_ep_changes, weights)
+    """最近四个月分析师预测 EP 比相对变化的加权均值。"""
+    return _weighted_changes(monthly_forecast_ep_changes, weights)
 
 
 def calculate_epsf_c(
-    quarterly_forecast_eps_changes: pd.DataFrame,
+    monthly_forecast_eps_changes: pd.DataFrame,
     weights: Sequence[float],
 ) -> pd.Series:
-    """最近四个季度分析师预测 EPS 相对变化的加权均值。"""
-    return _weighted_changes(quarterly_forecast_eps_changes, weights)
+    """最近四个月分析师预测 EPS 相对变化的加权均值。"""
+    return _weighted_changes(monthly_forecast_eps_changes, weights)
 
 
 def calculate_dtop(

@@ -18,7 +18,7 @@ class BarraMomentum(FactorBase):
         if not isinstance(index_code, str) or not index_code.strip():
             raise ValueError("index_code must be a non-empty string")
         super().__init__(
-            window="273D",
+            window="528D",
             data_fields=["close", "gc001_weight", "total_mv"],
             index_code=index_code.strip(),
         )

@@ -75,6 +75,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--benchmark", help="基准指数代码；指定后生成完整报告")
     parser.add_argument("--strategy-group", type=int, help="策略组编号（从1开始），默认最高组")
     parser.add_argument("--rolling-window", type=int, default=60, help="滚动统计窗口")
+    parser.add_argument("--slippage-bps", type=float, default=0.0,
+                        help="买卖各自的不利滑点，单位基点，默认0（5表示0.05%%）")
     parser.add_argument("--style-db", help="风格因子数据库，启用风格相关性分析")
     parser.add_argument("--style-fields", nargs="+", help="风格数据库中的因子列名")
     return parser.parse_args()
@@ -201,13 +203,19 @@ def calculate_rolling_performance(net_values: pd.DataFrame, window: int) -> dict
 
 
 def load_benchmark(data_manager: DataManager, index: pd.Index, code: str) -> pd.Series:
-    """严格按每日净值日期读取基准 close，不填补缺失行情。"""
-    prices = data_manager.get_index_data(code, index.tolist(), "1D")
+    """初始现金为1，次日 open 买入，之后每日按 close 估值，不计滑点。"""
+    if len(index) < 2:
+        raise ValueError("benchmark requires initial cash and at least one valuation day")
+    prices = data_manager.get_index_data(code, index.tolist(), "1D", ["open", "close"])
+    opening = prices["open"].droplevel("ts_code").reindex(index).iloc[1]
+    if not np.isfinite(opening) or opening <= 0:
+        raise ValueError(f"benchmark {code} has missing/invalid entry open")
     close = prices["close"].droplevel("ts_code").reindex(index)
+    close.iloc[0] = opening  # 首个信号日为现金初始行，不包含该日指数持仓收益。
     if close.empty or not np.isfinite(close.to_numpy()).all() or (close <= 0).any():
         missing = close.index[close.isna() | (close <= 0)].tolist()
         raise ValueError(f"benchmark {code} has missing/invalid close: {missing[:10]}")
-    return (close / close.iloc[0]).rename("Benchmark")
+    return (close / opening).rename("Benchmark")
 
 
 def create_backtest_reports(
@@ -220,8 +228,9 @@ def create_backtest_reports(
     rolling_window: int,
     title: str,
     output_dir: Path,
+    slippage_bps: float = 0.0,
 ) -> tuple[Path, Path]:
-    """生成两类 close 报告并保存其底层数据；不写入源数据库。
+    """生成开盘调仓、收盘估值报告并保存底层数据；不写入源数据库。
 
     超额为净值比值；Spread 为最高组减最低组每日收益差的复利研究曲线，
     相当于每日重置两腿名义敞口，不代表真实融券组合。
@@ -249,7 +258,7 @@ def create_backtest_reports(
         trades["turnover"] = (trades["buy_amount"] + trades["sell_amount"]) / trades["wealth"]
         recorded = trades.pivot(index="trade_date", columns="group", values="turnover")
         turnover.update(recorded)
-    mean_turnover = float(turnover[strategy_name].mean())
+    mean_turnover = float(turnover[strategy_name].iloc[1:].mean())
     ic_stats = calculate_ic_statistics(rank_ic, forward_days)
     strategy = metrics.loc["Strategy"]
     excess = metrics.loc["Excess"]
@@ -281,8 +290,14 @@ def create_backtest_reports(
     selected_trades = (trades.loc[trades["group"] == strategy_name]
                        if not trades.empty else pd.DataFrame())
     summary = {
-        "Date Range": f"{groups.index[0]} - {groups.index[-1]}",
-        "Valuation Days": len(groups), "Return Days": len(returns),
+        "Date Range": f"{groups.index[1]} - {groups.index[-1]}",
+        "Initial NAV Date": groups.index[0],
+        "Valuation Days": len(groups) - 1, "Return Days": len(returns),
+        "Slippage (bps/side)": slippage_bps,
+        "Slippage Cost (NAV units)": (
+            float(selected_trades["slippage_cost"].sum())
+            if not selected_trades.empty else 0.0
+        ),
         "Rolling Window": rolling_window, "Strategy Group": strategy_name,
         "Best Group (in sample)": best_group,
         "Avg Holdings at Rebalance": (
@@ -305,9 +320,10 @@ def create_backtest_reports(
         "summary": pd.DataFrame({"Value": summary}),
         "group_cards": group_cards, "strategy_cards": strategy_cards,
         "conventions": (
-            "T+1 close; no fees; RF=0; excess NAV=strategy/benchmark; "
+            f"T+1 open; close valuation; slippage={slippage_bps:g}bps/side; "
+            "no commissions/taxes; RF=0; excess NAV=strategy/benchmark; "
             "Spread=compounded daily high-low return spread (research only); "
-            "turnover=two-way, includes initial entry and zero-trade days"
+            "turnover=two-way, includes entry/zero-trade days, excludes initial cash row"
         ),
     }
     output_dir = Path(output_dir)
@@ -480,6 +496,8 @@ def main() -> None:
         raise ValueError("style-db and style-fields must be specified together")
     if args.forward_days <= 0:
         raise ValueError("forward-days must be positive")
+    if not np.isfinite(args.slippage_bps) or not 0 <= args.slippage_bps < 10_000:
+        raise ValueError("slippage-bps must be finite and in [0, 10000)")
 
     FactorBase.validate_n_groups(args.n_groups)
     if args.rolling_window < 2:
@@ -508,6 +526,7 @@ def main() -> None:
     print(f"因子: {factor_name}")
     print(f"区间: {args.start_date} - {args.end_date}")
     print(f"预测周期: {args.forward_days} 个交易日")
+    print(f"成交: 次日开盘；每日收盘估值；单边滑点: {args.slippage_bps:g}基点")
 
     calculation_started = perf_counter()
     data_manager = DataManager(
@@ -529,6 +548,7 @@ def main() -> None:
         group_net_values = factor.calculate_group_net_values(
             signal_frame, data_manager, args.forward_days, args.n_groups,
             trade_records=trade_records if args.benchmark else None,
+            slippage_bps=args.slippage_bps,
         )
         if args.benchmark:
             benchmark = load_benchmark(data_manager, group_net_values.index, args.benchmark)
@@ -565,6 +585,7 @@ def main() -> None:
             group_net_values, benchmark, rank_ic, trade_records, args.forward_days,
             strategy_group, args.rolling_window,
             f"{factor_name} | Benchmark {args.benchmark}", args.plot_dir / factor_name,
+            slippage_bps=args.slippage_bps,
         )
         for path in report_paths:
             print(f"报告: {path}")

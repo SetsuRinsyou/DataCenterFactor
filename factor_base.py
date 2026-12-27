@@ -45,7 +45,7 @@ class FactorBase(ABC):
     def compute_eval(
         self, data_manager: DataManager, forward_days: int, n_groups: int = 5
     ) -> tuple[pd.DataFrame, pd.Series, pd.DataFrame]:
-        """计算完整请求区间的因子矩阵、每日 RankIC 和分层收益（默认五组）。"""
+        """计算因子矩阵、开盘到开盘收益的每日 RankIC 和分层收益。"""
         self.validate_n_groups(n_groups)
         signals = []
         ic_series = []
@@ -331,11 +331,13 @@ class FactorBase(ABC):
         rebalance_days: int,
         n_groups: int = 5,
         trade_records: list[dict] | None = None,
+        slippage_bps: float = 0.0,
     ) -> pd.DataFrame:
-        """次日收盘调仓、持有期固定复权份额，逐交易日计算分组净值（默认五组）。
+        """次日开盘调仓、收盘估值；首个信号日记录建仓前净值 1。
 
         trade_records 可选接收逐次调仓的持仓数及买卖金额，不改变返回类型。
-        无费用；停牌仓位保留，不能买入的目标份额留作现金。
+        slippage_bps 为买卖各自的不利滑点基点，仅实际份额变动产生成本。
+        不计手续费和税费；停牌仓位保留，不能买入的目标份额留作现金。
         非停牌报价缺失时拒绝继续估值，避免静默丢失持仓。
         """
         if (
@@ -344,16 +346,22 @@ class FactorBase(ABC):
             or rebalance_days <= 0
         ):
             raise ValueError("rebalance_days must be a positive integer")
+        if (isinstance(slippage_bps, bool) or not np.isfinite(slippage_bps)
+                or not 0 <= slippage_bps < 10_000):
+            raise ValueError("slippage_bps must be finite and in [0, 10000)")
+        slippage = slippage_bps / 10_000
         self.validate_n_groups(n_groups)
         dates = data_manager.calender.loc[
             data_manager.calender["is_open"] == 1, "cal_date"
         ].tolist()
         labels = [f"group_{group}" for group in range(1, n_groups + 1)]
         result = pd.DataFrame(
-            index=pd.Index(dates[1:], name="trade_date"), columns=labels, dtype=float
+            index=pd.Index(dates if len(dates) >= 2 else [], name="trade_date"),
+            columns=labels, dtype=float
         )
         if result.empty:
             return result
+        result.iloc[0] = 1.0
         suspended = {}
         for date, symbol in data_manager.connection.execute(
             """SELECT trade_date, ts_code FROM anomaly
@@ -383,56 +391,83 @@ class FactorBase(ABC):
                 *(set(position.index) for position in holdings.values())
             ))
             prices = (
-                data_manager.get_market_data(period_dates, "1D", ["close"], symbols)
-                ["close"].unstack("ts_code").reindex(index=period_dates, columns=symbols)
-                if symbols else pd.DataFrame(index=period_dates)
+                data_manager.get_market_data(period_dates, "1D", ["open", "close"], symbols)
+                if symbols else pd.DataFrame()
             )
-            prices = prices.where(np.isfinite(prices) & (prices > 0))
+            close = (prices["close"].unstack("ts_code").reindex(index=period_dates, columns=symbols)
+                     if symbols else pd.DataFrame(index=period_dates))
+            opening = (prices["open"].unstack("ts_code").reindex(index=period_dates, columns=symbols)
+                       if symbols else pd.DataFrame(index=period_dates))
+            close = close.where(np.isfinite(close) & (close > 0))
+            opening = opening.where(np.isfinite(opening) & (opening > 0))
             for date in period_dates:
                 unavailable = suspended.get(date, set())
-                marks = prices.loc[date].copy()
+                marks = close.loc[date].copy()
+                entry = opening.loc[date].copy()
                 for symbol in unavailable.intersection(marks.index):
-                    if pd.isna(marks[symbol]) and symbol in last_prices.index:
-                        marks[symbol] = last_prices[symbol]
+                    if symbol in last_prices.index:
+                        if pd.isna(marks[symbol]):
+                            marks[symbol] = last_prices[symbol]
+                        if pd.isna(entry[symbol]):
+                            entry[symbol] = last_prices[symbol]
                 for label in labels:
                     position = holdings[label]
+                    if date == period_dates[0] and groups is not None:
+                        held_prices = entry.reindex(position.index)
+                        if held_prices.isna().any():
+                            missing = held_prices.index[held_prices.isna()].tolist()
+                            raise ValueError(f"Missing held-stock open on {date}: {missing}")
+                        wealth = cash[label] + float((position * held_prices).sum())
+                        locked = position[position.index.isin(unavailable)]
+                        targets = groups.index[
+                            (groups == label) & ~groups.index.isin(locked.index)
+                        ]
+                        buyable = targets[~targets.isin(unavailable)]
+                        if entry.reindex(buyable).isna().any():
+                            raise ValueError(f"Missing entry open on {date}")
+                        tradable = position.index.difference(locked.index).union(buyable)
+                        old_values = (position.reindex(tradable, fill_value=0)
+                                      * entry.reindex(tradable)).to_numpy()
+                        available = cash[label] + float(old_values.sum())
+                        weights = tradable.isin(buyable).astype(float) / max(1, len(targets))
+                        budget = available
+                        if slippage:
+                            # budget + 对净成交金额计提的滑点 = 可用资产；取可行下界。
+                            low, high = 0.0, available
+                            for _ in range(50):
+                                middle = (low + high) / 2
+                                cost = slippage * np.abs(middle * weights - old_values).sum()
+                                if middle + cost <= available:
+                                    low = middle
+                                else:
+                                    high = middle
+                            budget = low
+                        target_values = budget * weights
+                        amounts = target_values - old_values
+                        buy_amount = float(amounts.clip(min=0).sum()) * (1 + slippage)
+                        sell_amount = float(-amounts.clip(max=0).sum()) * (1 - slippage)
+                        slippage_cost = float(np.abs(amounts).sum()) * slippage
+                        cash[label] += sell_amount - buy_amount
+                        tolerance = 1e-12 * max(1.0, available)
+                        if cash[label] < -tolerance:
+                            raise ValueError(f"Negative cash after rebalance on {date}: {label}")
+                        cash[label] = max(0.0, cash[label])
+                        new_position = pd.Series(
+                            target_values, index=tradable, dtype=float
+                        ) / entry.reindex(tradable)
+                        position = pd.concat([locked, new_position[new_position > 0]])
+                        holdings[label] = position
+                        if trade_records is not None:
+                            trade_records.append({
+                                "trade_date": date, "group": label, "wealth": wealth,
+                                "buy_amount": buy_amount, "sell_amount": sell_amount,
+                                "holdings": len(position), "slippage_cost": slippage_cost,
+                            })
                     held_prices = marks.reindex(position.index)
                     if held_prices.isna().any():
                         missing = held_prices.index[held_prices.isna()].tolist()
-                        raise ValueError(f"Missing held-stock price on {date}: {missing}")
-                    wealth = cash[label] + float((position * held_prices).sum())
-                    result.loc[date, label] = wealth
-                    if date != period_dates[0] or groups is None:
-                        continue
-                    # 停牌旧仓无法卖出，其余资金在目标股票之间等额分配。
-                    locked = position[position.index.isin(unavailable)]
-                    budget = wealth - float((locked * marks.reindex(locked.index)).sum())
-                    targets = groups.index[
-                        (groups == label) & ~groups.index.isin(locked.index)
-                    ]
-                    new_position = locked.copy()
-                    cash[label] = budget
-                    if len(targets):
-                        allocation = budget / len(targets)
-                        for symbol in targets:
-                            if symbol in unavailable:
-                                continue
-                            if pd.isna(marks[symbol]):
-                                raise ValueError(f"Missing entry price on {date}: {symbol}")
-                            if allocation > 0:
-                                new_position.loc[symbol] = allocation / marks[symbol]
-                                cash[label] -= allocation
-                    if trade_records is not None:
-                        traded = new_position.subtract(position, fill_value=0)
-                        amounts = traded * marks.reindex(traded.index)
-                        trade_records.append({
-                            "trade_date": date, "group": label,
-                            "wealth": wealth,
-                            "buy_amount": float(amounts.clip(lower=0).sum()),
-                            "sell_amount": float(-amounts.clip(upper=0).sum()),
-                            "holdings": len(new_position),
-                        })
-                    holdings[label] = new_position
+                        raise ValueError(f"Missing held-stock close on {date}: {missing}")
+                    result.loc[date, label] = cash[label] + float((position * held_prices).sum())
                 last_prices = marks.combine_first(last_prices)
         return result
 

@@ -19,7 +19,7 @@ class BarraResidualVolatility(FactorBase):
         if not isinstance(index_code, str) or not index_code.strip():
             raise ValueError("index_code must be a non-empty string")
         super().__init__(
-            window="252D",
+            window="507D",
             data_fields=["close", "gc001_weight", "total_mv"],
             index_code=index_code.strip(),
         )

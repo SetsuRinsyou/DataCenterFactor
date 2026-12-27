@@ -17,7 +17,7 @@ class BarraAnalystSentiment(FactorBase):
 
     def __init__(self):
         super().__init__(
-            window="252D",
+            window="84D",
             data_fields=[
                 "total_mv",
                 "total_share",
@@ -80,7 +80,7 @@ class BarraAnalystSentiment(FactorBase):
         forecast_ep = forecast_eps.divide(price.where(price != 0)).replace(
             [np.inf, -np.inf], np.nan
         )
-        snapshot_offsets = [252, 189, 126, 63, 0]
+        snapshot_offsets = [84, 63, 42, 21, 0]
         eps_levels = pd.DataFrame(
             [forecast_eps.iloc[-offset - 1] for offset in snapshot_offsets]
         )
@@ -95,21 +95,21 @@ class BarraAnalystSentiment(FactorBase):
         ep_denominator = (
             ep_levels.abs() + previous_ep.abs()
         ) / 2
-        quarterly_eps_changes = (
+        monthly_eps_changes = (
             (eps_levels - previous_eps) / eps_denominator.where(
                 eps_denominator != 0
             )
         ).iloc[1:]
-        quarterly_ep_changes = (
+        monthly_ep_changes = (
             (ep_levels - previous_ep) / ep_denominator.where(
                 ep_denominator != 0
             )
         ).iloc[1:]
         epsf_c = calculate_epsf_c(
-            quarterly_eps_changes, [3.0, 5.0, 7.0, 9.0]
+            monthly_eps_changes, [3.0, 5.0, 7.0, 9.0]
         )
         etopf_c = calculate_etopf_c(
-            quarterly_ep_changes, [3.0, 5.0, 7.0, 9.0]
+            monthly_ep_changes, [3.0, 5.0, 7.0, 9.0]
         )
 
         descriptors = pd.DataFrame(

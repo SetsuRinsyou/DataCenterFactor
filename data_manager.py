@@ -1082,15 +1082,21 @@ class DataManager(object):
                     ] = values
         return result
 
-    def get_index_data(self, index_code: str, trade_dates: list[str], pre_window: str) -> pd.DataFrame:
+    def get_index_data(self, index_code: str, trade_dates: list[str], pre_window: str,
+                       data_fields: list[str] | None = None) -> pd.DataFrame:
+        """读取指数行情，默认 close；基准开盘建仓可额外请求 open。"""
         if not index_code:
             raise ValueError("index_code cannot be empty")
 
+        fields = ["close"] if data_fields is None else list(data_fields)
+        if not fields or len(fields) != len(set(fields)) or set(fields) - {"open", "close"}:
+            raise ValueError("index fields must be unique open/close fields")
+        columns = ", ".join(f'"{field}"' for field in fields)
         start_date = self.get_pre_window_start_date(trade_dates[0], pre_window)
         end_date = trade_dates[-1]
         data = self.connection.execute(
-            """
-            SELECT trade_date, ts_code, close
+            f"""
+            SELECT trade_date, ts_code, {columns}
             FROM "index"
             WHERE trade_date BETWEEN ? AND ?
               AND ts_code = ?
@@ -1292,6 +1298,7 @@ class DataManager(object):
         lookforward_windows: int,
         symbols: list[str],
     ) -> pd.DataFrame:
+        """不含滑点的 open(T+1+N)/open(T+1)-1；日期偏移为交易日。"""
         if (
             isinstance(lookforward_windows, bool)
             or not isinstance(lookforward_windows, (int, np.integer))
@@ -1331,7 +1338,7 @@ class DataManager(object):
         symbol_placeholders = ", ".join("?" for _ in symbols)
         data = self.connection.execute(
             f"""
-            SELECT trade_date, ts_code, close, adj_factor
+            SELECT trade_date, ts_code, open, adj_factor
             FROM market
             WHERE trade_date IN ({date_placeholders})
               AND ts_code IN ({symbol_placeholders})
@@ -1339,8 +1346,9 @@ class DataManager(object):
             """,
             [*required_dates, *symbols],
         ).fetchdf()
-        data["close"] = data["close"] * data["adj_factor"]
-        prices = data.pivot(index="trade_date", columns="ts_code", values="close")
+        data["open"] = data["open"] * data["adj_factor"]
+        data["open"] = data["open"].where(np.isfinite(data["open"]) & (data["open"] > 0))
+        prices = data.pivot(index="trade_date", columns="ts_code", values="open")
         start_prices = prices.reindex(index=start_dates, columns=symbols)
         end_prices = prices.reindex(index=end_dates, columns=symbols)
         start_prices.index = trade_dates

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Download daily market data for all historical mainland A-share stocks."""
 
+import argparse
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -234,15 +235,23 @@ def fetch_calendar(pro, start_date: str, end_date: str) -> pd.DataFrame:
 
 
 def write_calendar(
-    connection: duckdb.DuckDBPyConnection, calendar: pd.DataFrame, start_date: str, end_date: str
+    connection: duckdb.DuckDBPyConnection,
+    calendar: pd.DataFrame,
+    start_date: str,
+    end_date: str,
+    *,
+    append_only: bool = False,
 ) -> None:
     connection.register("calendar_batch", calendar)
     try:
         connection.execute("BEGIN TRANSACTION")
-        connection.execute(
-            "DELETE FROM calender WHERE cal_date BETWEEN ? AND ?", [start_date, end_date]
-        )
-        connection.execute("INSERT INTO calender SELECT * FROM calendar_batch")
+        if append_only:
+            connection.execute("INSERT OR IGNORE INTO calender SELECT * FROM calendar_batch")
+        else:
+            connection.execute(
+                "DELETE FROM calender WHERE cal_date BETWEEN ? AND ?", [start_date, end_date]
+            )
+            connection.execute("INSERT INTO calender SELECT * FROM calendar_batch")
         connection.execute("COMMIT")
     except Exception:
         connection.execute("ROLLBACK")
@@ -346,6 +355,17 @@ def fetch_daily_basic(pro, trade_date: str) -> pd.DataFrame:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--append-through", metavar="YYYYMMDD", help="Append new trading dates")
+    args = parser.parse_args()
+    if args.append_through:
+        try:
+            target_date = datetime.strptime(args.append_through, "%Y%m%d")
+            if target_date.strftime("%Y%m%d") != args.append_through:
+                raise ValueError
+        except ValueError:
+            parser.error("--append-through requires YYYYMMDD")
+
     if not TUSHARE_API_KEY.strip():
         raise SystemExit("Please set the TUSHARE_API_KEY environment variable")
     if not DATABASE_PATH.exists():
@@ -356,7 +376,16 @@ def main() -> None:
         create_market_table(connection)
         create_calendar_table(connection)
         start_date, end_date = market_date_range(connection)
+        if args.append_through:
+            if args.append_through <= end_date:
+                print(f"Market already reaches {end_date}")
+                return
+            last_market_date = datetime.strptime(end_date, "%Y%m%d")
+            start_date = (last_market_date + timedelta(days=1)).strftime("%Y%m%d")
+            end_date = args.append_through
         pro = ts.pro_api(TUSHARE_API_KEY.strip())
+        if args.append_through:
+            pro._DataApi__http_url = "https://api.waditu.com/dataapi"
         stocks = fetch_all_a_universe(pro, start_date, end_date)
         universe = set(stocks["ts_code"])
         existing_dates = {
@@ -377,7 +406,9 @@ def main() -> None:
             expansion_frontier = None
 
         calendar = fetch_calendar(pro, start_date, end_date)
-        write_calendar(connection, calendar, start_date, end_date)
+        write_calendar(
+            connection, calendar, start_date, end_date, append_only=bool(args.append_through)
+        )
         trading_dates = [
             row[0]
             for row in connection.execute(
@@ -411,10 +442,12 @@ def main() -> None:
                 """
                 SELECT trade_date
                 FROM market
+                WHERE trade_date BETWEEN ? AND ?
                 GROUP BY trade_date
                 HAVING COUNT(*) FILTER (WHERE adj_factor IS NULL) = COUNT(*)
                 ORDER BY trade_date
-                """
+                """,
+                [start_date, end_date],
             ).fetchall()
         ]
         indicator_missing_condition = " AND ".join(
@@ -426,10 +459,12 @@ def main() -> None:
                 f"""
                 SELECT trade_date
                 FROM market
+                WHERE trade_date BETWEEN ? AND ?
                 GROUP BY trade_date
                 HAVING COUNT(*) FILTER (WHERE {indicator_missing_condition}) = COUNT(*)
                 ORDER BY trade_date
-                """
+                """,
+                [start_date, end_date],
             ).fetchall()
         ]
         print(

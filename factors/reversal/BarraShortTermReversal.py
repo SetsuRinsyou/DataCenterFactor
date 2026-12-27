@@ -10,10 +10,10 @@ from factors.barra.BarraCNE6Descriptors import (
 
 
 class BarraShortTermReversal(FactorBase):
-    """过去 21 个交易日、半衰期 5 日的对数收益率加权和。"""
+    """63 日、半衰期 10 日、滞后 1 日并平滑 3 日的反转收益。"""
 
     def __init__(self):
-        super().__init__(window="21D", data_fields=["close", "total_mv"])
+        super().__init__(window="66D", data_fields=["close", "total_mv"])
 
     def calculate_daily_factor(
         self,
@@ -25,7 +25,7 @@ class BarraShortTermReversal(FactorBase):
         close = market_data["close"].loc[history_start:trade_date].reindex(
             columns=symbols
         )
-        returns = close.pct_change(fill_method=None).tail(21)
+        returns = close.pct_change(fill_method=None)
         descriptor = calculate_strev(returns)
         market_cap = market_data["total_mv"].reindex(
             index=[trade_date], columns=symbols

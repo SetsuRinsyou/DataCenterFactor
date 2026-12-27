@@ -2,6 +2,8 @@
 """Build the point-in-time quarterly financial input table in DuckDB."""
 
 import argparse
+import logging
+import math
 import time
 from bisect import bisect_right
 from collections import defaultdict
@@ -80,6 +82,14 @@ CNE6_CASHFLOW_FIELDS = [
 ]
 CASHFLOW_FIELDS = [*DEPRECIATION_CASHFLOW_FIELDS, *CNE6_CASHFLOW_FIELDS]
 GROWTH_FIELDS = ["tr_yoy", "dt_netprofit_yoy", "ocf_yoy"]
+GROWTH_TTM_FIELDS = {
+    "revenue", "n_income_attr_p", "n_cashflow_act", "c_pay_acq_const_fiolta",
+}
+# 2025Q1 restates 2024Q1 for the Chengfei merger; the 2024 annual is still old-scope.
+# Evidence: cninfo 1223383300.PDF and 1222929243.PDF. Match exact input versions only.
+CONFIRMED_TTM_BASIS_MISMATCHES = {
+    ("302132.SZ", "20250331", "20250429", "20250328", "20250429"),
+}
 
 INCOME_OUTPUTS = [f"{column}_ttm" for column in INCOME_FIELDS]
 BALANCE_OUTPUTS = [f"{column}_mrq" for column in BALANCE_FIELDS]
@@ -201,6 +211,10 @@ def create_financial_report_event_table(connection: duckdb.DuckDBPyConnection) -
 
 def prepare_financial_report_events(source: str, frame: pd.DataFrame) -> pd.DataFrame:
     """Convert normalized Tushare rows to report-period events."""
+    if frame.attrs:
+        # Pandas copies attrs into every group; keep bulky audit records out of TTM work.
+        frame = frame.copy(deep=False)
+        frame.attrs.clear()
     if source == "income":
         events = build_ttm_events(frame, INCOME_FIELDS, INCOME_OUTPUTS, set(frame["end_date"]))
     elif source == "balancesheet":
@@ -257,7 +271,7 @@ def sync_financial_report_events(
     connection: duckdb.DuckDBPyConnection, pro, universe: set[str],
     market_max_date: str, counters: dict[str, "ApiCounter"]
 ) -> None:
-    """Backfill all quarters and all four source types without altering financial."""
+    """Backfill original and revised consolidated events without altering financial."""
     periods = quarter_periods(FIRST_PERIOD, market_max_date)
     before = financial_fingerprint(connection, FINANCIAL_COLUMNS)
     create_financial_report_event_table(connection)
@@ -265,6 +279,8 @@ def sync_financial_report_events(
         raw = fetch_source(
             pro, source, periods, universe, market_max_date, counters,
             fill_interior_gaps=False,
+            report_types=("1", "4", "5"),
+            exclude_conflicts=True,
         )
         events = prepare_financial_report_events(source, raw)
         upsert_financial_report_events(connection, events)
@@ -473,6 +489,8 @@ def call_api(pro, endpoint: str, counters: dict[str, ApiCounter], **kwargs) -> p
             time.sleep(REQUEST_INTERVAL_SECONDS)
             if frame is None:
                 return pd.DataFrame()
+            if len(frame.columns) == 0:
+                raise RuntimeError(f"{endpoint} returned no columns; possible HTTP failure")
             if len(frame) >= 6000 and endpoint.endswith("_vip"):
                 counter.capped_responses += 1
             if len(frame) == 100 and not endpoint.endswith("_vip") and endpoint != "repo_daily":
@@ -493,7 +511,17 @@ def normalize_source(
     source: str,
     periods: set[str],
     universe: set[str],
+    report_types: tuple[str, ...] = ("1",),
+    exclude_conflicts: bool = False,
 ) -> pd.DataFrame:
+    """Select disclosed versions; legacy snapshot callers retain type 1 only.
+
+    For coincident dates prefer type 1, then 4, then 5, and the updated row
+    within that type. Conflicting rows with identical priority are rejected,
+    or their entire stock/source is excluded and recorded in DataFrame attrs.
+    """
+    if not report_types or set(report_types) - {"1", "4", "5"}:
+        raise ValueError("report_types must contain consolidated types 1, 4, or 5")
     config = SOURCE_CONFIG[source]
     required = [*config["meta"], *config["fields"]]
     if frame.empty:
@@ -507,7 +535,7 @@ def normalize_source(
     data["end_date"] = data["end_date"].astype(str)
     data = data[data["ts_code"].isin(universe) & data["end_date"].isin(periods)].copy()
     if source != "fina_indicator":
-        data = data[data["report_type"].astype(str) == "1"].copy()
+        data = data[data["report_type"].astype(str).isin(report_types)].copy()
         data["effective_date"] = data["f_ann_date"].where(
             data["f_ann_date"].notna() & (data["f_ann_date"].astype(str) != ""),
             data["ann_date"],
@@ -523,12 +551,36 @@ def normalize_source(
         pd.to_numeric(data["update_flag"], errors="coerce").fillna(0).eq(1).astype(int)
     )
     data["_sequence"] = range(len(data))
+    conflict_rows = []
+    excluded = []
+    order = ["ts_code", "end_date", "effective_date"]
+    if source != "fina_indicator" and len(report_types) > 1:
+        data["_report_priority"] = data["report_type"].astype(str).map(
+            {"5": 0, "4": 1, "1": 2}
+        )
+        order.append("_report_priority")
+        priority = [*order, "_update_priority"]
+        values = ["comp_type", *config["fields"]]
+        conflicts = data.groupby(priority, dropna=False)[values].nunique(dropna=False)
+        if conflicts.gt(1).any(axis=1).any():
+            keys = conflicts.index[conflicts.gt(1).any(axis=1)].tolist()
+            if not exclude_conflicts:
+                raise ValueError(f"Ambiguous same-date {source} versions: {keys[:5]}")
+            excluded = sorted({key[0] for key in keys})
+            conflict_rows = data.loc[data.ts_code.isin(excluded), required].to_dict("records")
+            data = data[~data.ts_code.isin(excluded)].copy()
+            print(f"{source}: quarantined {len(excluded)} stocks with ambiguous versions; "
+                  f"examples={excluded[:10]}", flush=True)
     data = data.sort_values(
-        ["ts_code", "end_date", "effective_date", "_update_priority", "_sequence"]
+        [*order, "_update_priority", "_sequence"]
     ).drop_duplicates(["ts_code", "end_date", "effective_date"], keep="last")
     for column in config["fields"]:
         data[column] = pd.to_numeric(data[column], errors="coerce")
-    return data[["ts_code", "end_date", "effective_date", "comp_type", *config["fields"]]].reset_index(drop=True)
+    result = data[["ts_code", "end_date", "effective_date", "comp_type", *config["fields"]]].reset_index(drop=True)
+    if excluded:
+        result.attrs["excluded_conflicts"] = excluded
+        result.attrs["conflict_rows"] = conflict_rows
+    return result
 
 
 def concat_source_frames(frames: list[pd.DataFrame], columns: list[str]) -> pd.DataFrame:
@@ -560,40 +612,46 @@ def fetch_source(
     market_max_date: str,
     counters: dict[str, ApiCounter],
     fill_interior_gaps: bool = True,
+    report_types: tuple[str, ...] = ("1",),
+    exclude_conflicts: bool = False,
 ) -> pd.DataFrame:
+    """Fetch each requested consolidated type with independent pagination."""
+    if not report_types or set(report_types) - {"1", "4", "5"}:
+        raise ValueError("report_types must contain consolidated types 1, 4, or 5")
     config = SOURCE_CONFIG[source]
     fields = ",".join([*config["meta"], *config["fields"]])
     frames = []
     for index, period in enumerate(periods, start=1):
-        offset = 0
         page_count = 0
         target_rows = 0
-        while True:
-            kwargs = {
-                "period": period,
-                "fields": fields,
-                "limit": VIP_PAGE_LIMIT,
-                "offset": offset,
-            }
-            if source != "fina_indicator":
-                kwargs["report_type"] = "1"
-            frame = call_api(pro, config["vip"], counters, **kwargs)
-            page_count += 1
-            raw_rows = len(frame)
-            if not frame.empty:
-                frame = frame[frame["ts_code"].astype(str).isin(universe)].copy()
-                frames.append(frame)
-                target_rows += len(frame)
-            if raw_rows < VIP_PAGE_LIMIT:
-                break
-            offset += VIP_PAGE_LIMIT
+        for report_type in report_types if source != "fina_indicator" else (None,):
+            offset = 0
+            while True:
+                kwargs = {
+                    "period": period,
+                    "fields": fields,
+                    "limit": VIP_PAGE_LIMIT,
+                    "offset": offset,
+                }
+                if report_type is not None:
+                    kwargs["report_type"] = report_type
+                frame = call_api(pro, config["vip"], counters, **kwargs)
+                page_count += 1
+                raw_rows = len(frame)
+                if not frame.empty:
+                    frame = frame[frame["ts_code"].astype(str).isin(universe)].copy()
+                    frames.append(frame)
+                    target_rows += len(frame)
+                if raw_rows < VIP_PAGE_LIMIT:
+                    break
+                offset += VIP_PAGE_LIMIT
         print(
             f"[{source} {index}/{len(periods)}] {period}: "
             f"{target_rows:,} target rows in {page_count} page(s)"
         )
 
     raw = concat_source_frames(frames, fields.split(","))
-    normalized = normalize_source(raw, source, set(periods), universe)
+    normalized = normalize_source(raw, source, set(periods), universe, report_types, exclude_conflicts)
     gap_codes = interior_gap_codes(normalized, periods) if fill_interior_gaps else []
     if gap_codes:
         print(f"{source}: {len(gap_codes):,} stocks have interior quarter gaps; using one fallback call per stock")
@@ -603,20 +661,21 @@ def fetch_source(
         if source == "fina_indicator":
             kwargs.update(start_date=periods[0], end_date=periods[-1])
         else:
-            kwargs.update(
-                start_date=f"{int(periods[0][:4]) - 1}0101",
-                end_date=market_max_date,
-                report_type="1",
-            )
-        counters[config["ordinary"]].fallback_calls += 1
-        fallback = call_api(pro, config["ordinary"], counters, **kwargs)
-        if not fallback.empty:
-            fallback_frames.append(fallback)
-        print(f"[{source} fallback {index}/{len(gap_codes)}] {ts_code}: {len(fallback):,} rows")
+            kwargs.update(start_date=f"{int(periods[0][:4]) - 1}0101",
+                          end_date=market_max_date)
+        for report_type in report_types if source != "fina_indicator" else (None,):
+            if report_type is not None:
+                kwargs["report_type"] = report_type
+            counters[config["ordinary"]].fallback_calls += 1
+            fallback = call_api(pro, config["ordinary"], counters, **kwargs)
+            if not fallback.empty:
+                fallback_frames.append(fallback)
+            print(f"[{source} fallback {index}/{len(gap_codes)}] "
+                  f"{ts_code} type={report_type}: {len(fallback):,} rows")
 
     if fallback_frames:
         combined = concat_source_frames([raw, *fallback_frames], fields.split(","))
-        normalized = normalize_source(combined, source, set(periods), universe)
+        normalized = normalize_source(combined, source, set(periods), universe, report_types, exclude_conflicts)
     return normalized
 
 
@@ -631,7 +690,14 @@ def build_ttm_events(
     value_fields: list[str],
     output_fields: list[str],
     calculate_periods: set[str],
+    quality_issues: list[dict] | None = None,
 ) -> pd.DataFrame:
+    """Build as-of TTM; revision/remainder checks only flag quality warnings.
+
+    Only confirmed, version-specific basis mismatches and nonfinite inputs are
+    withheld for Growth fields. Optional quality_issues receives warning/error
+    severity and the source inputs; warnings retain their calculated TTM.
+    """
     output_columns = ["ts_code", "report_end_date", "effective_date", "comp_type", *output_fields]
     if frame.empty:
         return pd.DataFrame(columns=output_columns)
@@ -641,6 +707,8 @@ def build_ttm_events(
         record_index[key] = group.to_dict("records")
 
     events = []
+    rejected = defaultdict(int)
+    warned = defaultdict(int)
     for (ts_code, period), current_records in record_index.items():
         if period not in calculate_periods:
             continue
@@ -663,6 +731,10 @@ def build_ttm_events(
         for effective_date in candidate_dates:
             current = latest_record(current_records, effective_date)
             dependencies = [latest_record(records, effective_date) for records in dependency_records]
+            prior_at_annual = (
+                latest_record(dependency_records[1], dependencies[0]["effective_date"])
+                if dependency_records and dependencies[0] else None
+            )
             event = {
                 "ts_code": ts_code,
                 "report_end_date": period,
@@ -680,8 +752,63 @@ def build_ttm_events(
                         value = None
                     else:
                         value = current_value + previous_annual - previous_same
+                        reason = None
+                        warnings = []
+                        if source_field in GROWTH_TTM_FIELDS:
+                            if not all(math.isfinite(item) for item in
+                                       (current_value, previous_annual, previous_same)):
+                                reason = "nonfinite_input"
+                            else:
+                                versions = (
+                                    ts_code, period, current["effective_date"],
+                                    dependencies[0]["effective_date"],
+                                    dependencies[1]["effective_date"],
+                                )
+                                if versions in CONFIRMED_TTM_BASIS_MISMATCHES:
+                                    reason = "confirmed_report_basis_mismatch"
+                                if (prior_at_annual is not None
+                                        and pd.notna(prior_at_annual.get(source_field))
+                                        and dependencies[1]["effective_date"]
+                                        > dependencies[0]["effective_date"]
+                                        and not math.isclose(
+                                            previous_same, prior_at_annual[source_field],
+                                            rel_tol=1e-12, abs_tol=0.01)):
+                                    warnings.append("unpaired_prior_ytd_revision")
+                                if (source_field in {"revenue", "c_pay_acq_const_fiolta"}
+                                        and min(current_value, previous_annual, previous_same) >= 0
+                                        and previous_same > previous_annual
+                                        and not math.isclose(previous_same, previous_annual,
+                                                             rel_tol=1e-12, abs_tol=0.01)):
+                                    warnings.append("negative_prior_year_remainder")
+                        field_issues = [(item, "warning") for item in warnings]
+                        if reason:
+                            field_issues.append((reason, "error"))
+                        for issue, severity in field_issues:
+                            counts = rejected if severity == "error" else warned
+                            counts[issue] += 1
+                            if quality_issues is not None:
+                                quality_issues.append({
+                                    "ts_code": ts_code, "report_end_date": period,
+                                    "effective_date": effective_date,
+                                    "field": source_field, "reason": issue,
+                                    "severity": severity,
+                                    "current_value": current_value,
+                                    "previous_annual": previous_annual,
+                                    "previous_same": previous_same,
+                                    "annual_effective": dependencies[0]["effective_date"],
+                                    "prior_effective": dependencies[1]["effective_date"],
+                                    "prior_at_annual": prior_at_annual.get(source_field)
+                                    if prior_at_annual else None,
+                                    "unverified_ttm": value,
+                                })
+                        if reason:
+                            value = None
                 event[output_field] = value
             events.append(event)
+    if rejected:
+        logging.warning("TTM Growth fields withheld: %s", dict(rejected))
+    if warned:
+        logging.warning("TTM quality warnings (values retained unless confirmed): %s", dict(warned))
     return pd.DataFrame(events, columns=output_columns).sort_values(
         ["ts_code", "report_end_date", "effective_date"], ignore_index=True
     )
